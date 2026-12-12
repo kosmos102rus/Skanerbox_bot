@@ -8,15 +8,14 @@ import json
 from urllib.parse import quote
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import aiosqlite
 
 # ================= НАСТРОЙКИ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-
 if not BOT_TOKEN:
-    raise ValueError("❌ BOT_TOKEN не найден! Добавьте его в переменные окружения Bothost.")
+    raise ValueError("❌ BOT_TOKEN не найден в переменных окружения Bothost!")
 
 LIMIT_FREE = 10
 MIN_DISCOUNT = 20
@@ -29,12 +28,40 @@ dp = Dispatcher()
 LINK_RE = r"https?://(www\.)?(ozon\.ru|market\.yandex\.ru|wildberries\.ru|wb\.ru)"
 URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
 
+# ================= КЛАВИАТУРЫ =================
+def main_keyboard():
+    """Главное меню как на скриншоте"""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="➕ Отслеживать", callback_data="hint_track"),
+            InlineKeyboardButton(text="💡 Найти дешевле", callback_data="find_cheaper"),
+        ],
+        [
+            InlineKeyboardButton(text="📋 Мои товары", callback_data="my_products"),
+            InlineKeyboardButton(text="🎁 PRO-версия", callback_data="premium"),
+        ],
+        [
+            InlineKeyboardButton(text="🔍 Поиск скидок", callback_data="keyword_search"),
+        ],
+    ])
+
+def product_keyboard(url: str, tracked_id: int):
+    """Клавиатура под карточкой товара"""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="➕ В список отслеживания", callback_data=f"add_{tracked_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🔗 Открыть в магазине", url=url),
+        ],
+    ])
+
 # ================= БАЗА ДАННЫХ =================
 async def init_db():
     async with aiosqlite.connect(DB_NAME) as db:
         await db.executescript("""
-        CREATE TABLE IF NOT EXISTS users (tg_id INTEGER PRIMARY KEY, broadcast INTEGER DEFAULT 0, active INTEGER DEFAULT 1);
-        CREATE TABLE IF NOT EXISTS tracked (id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER, url TEXT UNIQUE, marketplace TEXT, name TEXT, image TEXT, last_price REAL, old_price REAL, discount REAL);
+        CREATE TABLE IF NOT EXISTS users (tg_id INTEGER PRIMARY KEY, broadcast INTEGER DEFAULT 0, active INTEGER DEFAULT 1, pro INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS tracked (id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER, url TEXT UNIQUE, marketplace TEXT, name TEXT, image TEXT, last_price REAL, old_price REAL, discount REAL, added_at TEXT);
         CREATE TABLE IF NOT EXISTS seen_deals (url TEXT PRIMARY KEY);
         """)
         await db.commit()
@@ -53,9 +80,14 @@ async def count_tracked(tg_id: int) -> int:
 
 async def add_tracked(tg_id, p: dict):
     async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute("INSERT OR IGNORE INTO tracked (tg_id,url,marketplace,name,image,last_price,old_price,discount) VALUES (?,?,?,?,?,?,?,?)",
+        cur = await db.execute(
+            "INSERT OR IGNORE INTO tracked (tg_id,url,marketplace,name,image,last_price,old_price,discount,added_at) VALUES (?,?,?,?,?,?,?,?,datetime('now'))",
             (tg_id, p["url"], p["marketplace"], p["name"], p.get("image"), p["price"], p.get("old_price", p["price"]), p.get("discount", 0)))
         await db.commit()
+        # Возвращаем ID добавленной записи
+        cur2 = await db.execute("SELECT id FROM tracked WHERE tg_id=? AND url=?", (tg_id, p["url"]))
+        row = await cur2.fetchone()
+        return row[0] if row else None
 
 async def get_tracked_all():
     async with aiosqlite.connect(DB_NAME) as db:
@@ -63,9 +95,21 @@ async def get_tracked_all():
         cur = await db.execute("SELECT * FROM tracked")
         return [dict(r) for r in await cur.fetchall()]
 
+async def get_tracked_by_id(tracked_id: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM tracked WHERE id=?", (tracked_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
 async def update_price(tracked_id: int, price: float, old_price: float, discount: float):
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("UPDATE tracked SET last_price=?, old_price=?, discount=? WHERE id=?", (price, old_price, discount, tracked_id))
+        await db.commit()
+
+async def delete_tracked(tg_id: int, tracked_id: int):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("DELETE FROM tracked WHERE id=? AND tg_id=?", (tracked_id, tg_id))
         await db.commit()
 
 async def get_broadcast_users():
@@ -95,6 +139,10 @@ def parse_price(value):
     cleaned = re.sub(r"[^\d.]", "", value)
     try: return float(cleaned) if cleaned else None
     except ValueError: return None
+
+def format_price(price: float) -> str:
+    """Форматирует цену: 7650.0 -> '7 650'"""
+    return f"{int(price):,}".replace(",", " ")
 
 class OzonParser:
     BASE_API = "https://api.ozon.ru/composer-api.bx/page/json/v2"
@@ -221,53 +269,149 @@ async def parse_any(url: str):
         finally: await p.close()
     return None
 
-# ================= БОТ (AIОGRAM) =================
-def main_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📋 Мои товары", callback_data="my_products")],
-        [InlineKeyboardButton(text="🔔 Рассылка скидок ВКЛ", callback_data="broadcast_off")],
-    ])
+# ================= ХЕНДЛЕРЫ БОТА =================
 
 @dp.message(CommandStart())
 async def cmd_start(m: Message):
     await upsert_user(m.from_user.id, broadcast=1)
-    await m.answer("👋 Привет! Я слежу за ценами на Ozon, Яндекс Маркете и WB.\n\n📎 Нажми «Поделиться» в приложении маркетплейса и отправь ссылку мне. Я буду следить за ценой!", reply_markup=main_kb())
+    await m.answer(
+        "👋 <b>Добро пожаловать в Ценопад!</b>\n\n"
+        "Я отслеживаю цены на <b>Ozon, Яндекс Маркет и Wildberries</b>.\n\n"
+        "📎 <b>Как это работает:</b>\n"
+        "1. Нажми «Поделиться» в приложении магазина\n"
+        "2. Отправь ссылку мне\n"
+        "3. Я добавлю товар в список и напишу, когда цена упадёт\n\n"
+        "🔔 Также я сам присылаю горячие скидки раз в несколько часов!",
+        reply_markup=main_keyboard(),
+        parse_mode="HTML"
+    )
 
-@dp.callback_query(F.data == "broadcast_off")
-async def cb_boff(c):
-    await upsert_user(c.from_user.id, broadcast=0)
-    await c.message.edit_text("🔕 Рассылка выключена.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔔 Включить рассылку", callback_data="broadcast_on")]]))
+@dp.callback_query(F.data == "hint_track")
+async def cb_hint_track(c: CallbackQuery):
+    await c.message.answer(
+        "📎 <b>Как добавить товар:</b>\n\n"
+        "1. Открой Ozon / Яндекс Маркет / WB\n"
+        "2. Найди нужный товар\n"
+        "3. Нажми «Поделиться» → Telegram → этот бот\n\n"
+        "Готово! Я сразу проверю цену и добавлю в список.",
+        parse_mode="HTML"
+    )
 
-@dp.callback_query(F.data == "broadcast_on")
-async def cb_bon(c):
-    await upsert_user(c.from_user.id, broadcast=1)
-    await c.message.edit_text("🔔 Рассылка включена!", reply_markup=main_kb())
+@dp.callback_query(F.data == "find_cheaper")
+async def cb_find_cheaper(c: CallbackQuery):
+    await c.message.answer(
+        "💡 <b>Поиск аналогов дешевле</b>\n\n"
+        "Функция в разработке! Скоро здесь появится поиск похожих товаров по лучшей цене.",
+        parse_mode="HTML"
+    )
+
+@dp.callback_query(F.data == "premium")
+async def cb_premium(c: CallbackQuery):
+    await c.message.answer(
+        "🎁 <b>PRO-версия Ценопада</b>\n\n"
+        "✅ Безлимит отслеживаемых товаров\n"
+        "✅ Мгновенные уведомления\n"
+        "✅ Поиск аналогов дешевле\n"
+        "✅ История цен с графиками\n"
+        "✅ Без рекламы\n\n"
+        "💰 <b>99 ₽/мес</b>\n\n"
+        "Функция в разработке. Скоро будет доступна!",
+        parse_mode="HTML"
+    )
+
+@dp.callback_query(F.data == "keyword_search")
+async def cb_keyword_search(c: CallbackQuery):
+    await c.message.answer(
+        "🔍 <b>Поиск скидок по ключевым словам</b>\n\n"
+        "Функция в разработке! Скоро вы сможете написать, например, «наушники» — и я пришлю все актуальные скидки по этому запросу.",
+        parse_mode="HTML"
+    )
 
 @dp.callback_query(F.data == "my_products")
-async def cb_my(c):
+async def cb_my_products(c: CallbackQuery):
     items = await get_tracked_all()
     my_items = [i for i in items if i['tg_id'] == c.from_user.id]
-    if not my_items: return await c.message.answer("📋 Пока пусто.")
-    txt = "📋 <b>Ваши товары:</b>\n"
-    for it in my_items: txt += f"\n{it['id']}. {it['name'][:50]} - {it['last_price']:.0f} ₽"
-    await c.message.answer(txt, parse_mode="HTML")
+    if not my_items:
+        return await c.message.answer(
+            "📋 <b>Ваш список пуст</b>\n\n"
+            "Отправьте ссылку на товар через «Поделиться» из приложения магазина, и он появится здесь.",
+            parse_mode="HTML"
+        )
+    
+    txt = "📋 <b>Ваши товары ({count}):</b>\n\n".format(count=len(my_items))
+    kb = []
+    for it in my_items:
+        emoji = "🟢" if it['discount'] > 0 else "⚪"
+        txt += f"{emoji} <b>{it['name'][:50]}</b>\n"
+        txt += f"   💰 {format_price(it['last_price'])} ₽"
+        if it['discount'] > 0:
+            txt += f" (скидка -{it['discount']}%)"
+        txt += f"\n   🏪 {it['marketplace']}\n\n"
+        kb.append([InlineKeyboardButton(text=f"❌ Удалить", callback_data=f"del_{it['id']}")])
+    
+    await c.message.answer(txt, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
+
+@dp.callback_query(F.data.startswith("del_"))
+async def cb_del(c: CallbackQuery):
+    tracked_id = int(c.data.split("_")[1])
+    await delete_tracked(c.from_user.id, tracked_id)
+    await c.message.answer("🗑 Товар удалён из списка отслеживания.")
 
 @dp.message(F.text.regexp(LINK_RE))
 async def handle_link(m: Message):
     match = URL_PATTERN.search(m.text)
     if not match: return
+    
     url = match.group(0).split("?")[0].rstrip("/")
-    await m.answer("⏳ Проверяю товар...")
+    await m.answer("⏳ <b>Анализирую товар...</b>\n\nПроверяю актуальную цену и наличие.", parse_mode="HTML")
+    
     product = await parse_any(url)
-    if not product: return await m.answer("⚠️ Не удалось получить цену. Попробуй позже.")
-    if await count_tracked(m.from_user.id) >= LIMIT_FREE: return await m.answer(f"🚫 Лимит {LIMIT_FREE} товаров.")
-    await add_tracked(m.from_user.id, product)
-    cap = f"🔥 <b>Скидка -{product['discount']}%</b> на {product['marketplace']}\n\n<b>{product['name']}</b>\n\n💰 Было: <s>{product['old_price']:.0f} ₽</s>\n💰 Стало: <b>{product['price']:.0f} ₽</b>\n\n✅ Беру на отслеживание!"
-    await m.answer(cap, parse_mode="HTML")
+    if not product:
+        return await m.answer(
+            "⚠️ <b>Не удалось получить данные</b>\n\n"
+            "Возможные причины:\n"
+            "• Маркетплейс временно заблокировал запрос\n"
+            "• Ссылка устарела или битая\n\n"
+            "Попробуйте отправить ссылку ещё раз через 5-10 минут.",
+            parse_mode="HTML"
+        )
+    
+    if await count_tracked(m.from_user.id) >= LIMIT_FREE:
+        return await m.answer(
+            f"🚫 <b>Достигнут лимит бесплатной версии</b>\n\n"
+            f"Вы отслеживаете {LIMIT_FREE} товаров. Удалите лишние через «📋 Мои товары» или оформите PRO-версию для безлимита.",
+            parse_mode="HTML"
+        )
+    
+    tracked_id = await add_tracked(m.from_user.id, product)
+    
+    # Формируем красивый ответ как на скриншоте
+    mp_emoji = {"Ozon": "🔵", "Яндекс Маркет": "🟡", "Wildberries": "🟣"}.get(product['marketplace'], "🛒")
+    savings = product['old_price'] - product['price']
+    
+    caption = (
+        f"{mp_emoji} <b>СНИЖЕНИЕ ЦЕНЫ -{product['discount']}% на {product['marketplace']}</b>\n\n"
+        f"📦 <b>{product['name']}</b>\n\n"
+        f"💸 Было: <s>{format_price(product['old_price'])} ₽</s>\n"
+        f"💰 Сейчас: <b>{format_price(product['price'])} ₽</b>\n"
+        f"📉 Ваша экономия: <b>{format_price(savings)} ₽</b>\n\n"
+        f"✅ <b>Товар добавлен в список отслеживания!</b>\n"
+        f"Я напишу вам, когда цена упадёт ещё ниже."
+    )
+    
+    kb = product_keyboard(product['url'], tracked_id)
+    
+    try:
+        if product.get('image'):
+            await m.answer_photo(product['image'], caption=caption, reply_markup=kb, parse_mode="HTML")
+        else:
+            await m.answer(caption, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        await m.answer(caption, reply_markup=kb, parse_mode="HTML")
 
 # ================= ФОНОВЫЕ ЗАДАЧИ =================
 async def job_check_tracked():
-    logging.info("🔄 Проверка цен...")
+    logging.info("🔄 Проверка отслеживаемых товаров...")
     for item in await get_tracked_all():
         try:
             p = await parse_any(item["url"])
@@ -275,11 +419,24 @@ async def job_check_tracked():
             if p["price"] < item["last_price"]:
                 drop = item["last_price"] - p["price"]
                 await update_price(item["id"], p["price"], max(p["old_price"], item["old_price"]), p["discount"])
-                try: await bot.send_message(item["tg_id"], f"📉 <b>Цена упала!</b>\n\n<b>{item['name']}</b>\nБыло: <s>{item['last_price']:.0f} ₽</s>\nСтало: <b>{p['price']:.0f} ₽</b> (−{drop:.0f} ₽)\n\n🔗 {item['url']}", parse_mode="HTML")
+                try:
+                    await bot.send_message(
+                        item["tg_id"],
+                        f"📉 <b>ЦЕНА УПАЛА!</b>\n\n"
+                        f"📦 {item['name'][:60]}\n"
+                        f"🔗 {item['marketplace']}\n\n"
+                        f"Было: <s>{format_price(item['last_price'])} ₽</s>\n"
+                        f"Стало: <b>{format_price(p['price'])} ₽</b>\n"
+                        f"💸 Вы экономите: <b>{format_price(drop)} ₽</b>\n\n"
+                        f"👉 {item['url']}",
+                        parse_mode="HTML"
+                    )
                 except Exception: pass
-            else: await update_price(item["id"], p["price"], p["old_price"], p["discount"])
+            else:
+                await update_price(item["id"], p["price"], p["old_price"], p["discount"])
             await asyncio.sleep(random.uniform(2, 5))
-        except Exception as e: logging.error(f"Ошибка {item['id']}: {e}")
+        except Exception as e:
+            logging.error(f"Ошибка проверки {item['id']}: {e}")
 
 # ================= ЗАПУСК =================
 async def main():
@@ -287,7 +444,7 @@ async def main():
     sched = AsyncIOScheduler()
     sched.add_job(job_check_tracked, "interval", hours=3)
     sched.start()
-    logging.info("✅ Бот запущен и работает на хостинге!")
+    logging.info("✅ Бот запущен!")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
