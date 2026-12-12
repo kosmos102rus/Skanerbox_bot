@@ -14,6 +14,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiohttp import ClientTimeout
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import aiosqlite
 
@@ -34,8 +35,14 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-# Bot с увеличенным таймаутом
-session = AiohttpSession()
+# Bot с увеличенными таймаутами
+session = AiohttpSession(
+    timeout=ClientTimeout(
+        total=120,
+        connect=30,
+        sock_read=60
+    )
+)
 bot = Bot(
     token=BOT_TOKEN,
     session=session,
@@ -532,7 +539,7 @@ async def cmd_start(m: Message):
 
 @dp.callback_query(F.data == "back_to_menu")
 async def cb_back(c: CallbackQuery):
-    await c.message.answer("🏠 Главное меню:", reply_markup=main_keyboard())
+    await safe_answer(c.message, "🏠 Главное меню:", reply_markup=main_keyboard())
 
 @dp.callback_query(F.data == "hint_track")
 async def cb_hint_track(c: CallbackQuery):
@@ -778,16 +785,41 @@ async def job_check_tracked():
         except Exception as e:
             log.error(f"Ошибка проверки {item['id']}: {e}")
 
-# ================= ЗАПУСК =================
+# ================= ЗАПУСК С АВТОПЕРЕЗАПУСКОМ =================
+async def run_polling_with_retry():
+    """Бесконечный polling с автоперезапуском при ошибках"""
+    while True:
+        try:
+            log.info("🚀 Запуск polling...")
+            await dp.start_polling(
+                bot,
+                skip_updates=True,
+                timeout=60,
+                allowed_updates=["message", "callback_query"],
+            )
+        except TelegramNetworkError as e:
+            log.error(f"❌ Сетевая ошибка polling: {e}. Перезапуск через 10 сек...")
+            await asyncio.sleep(10)
+        except TelegramRetryAfter as e:
+            log.warning(f"⏳ Telegram просит подождать {e.retry_after} сек")
+            await asyncio.sleep(e.retry_after)
+        except Exception as e:
+            log.error(f"❌ Неожиданная ошибка polling: {e}. Перезапуск через 15 сек...")
+            await asyncio.sleep(15)
+        finally:
+            log.info("🔄 Polling остановлен, перезапускаем...")
+
 async def main():
     await init_db()
-    log.info("⏳ Ожидание инициализации сети...")
+    log.info("⏳ Ожидание инициализации сети (10 сек)...")
     await asyncio.sleep(10)
+    
     sched = AsyncIOScheduler()
     sched.add_job(job_check_tracked, "interval", hours=3)
     sched.start()
-    log.info("✅ Бот запущен!")
-    await dp.start_polling(bot, skip_updates=True)
+    
+    log.info("✅ Бот запущен! Запускаем polling с автоперезапуском...")
+    await run_polling_with_retry()
 
 if __name__ == "__main__":
     asyncio.run(main())
